@@ -8,7 +8,10 @@ from llmSHAP.attribution_methods.shapley_attribution import ShapleyAttribution
 
 from ExplainabilityMethodsRepository.ollama_interface import OllamaInterface
 
+# The system prompt when the template doesn't carry one (see _split_system).
 SYSTEM_MESSAGE = "You are a grounded QA assistant."
+_SYSTEM_PREFIX = "system: "
+_USER_SEPARATOR = "\n\nuser: "
 QUESTION_KEY = "question"
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
@@ -41,8 +44,19 @@ def _format_context(chunks: List[str], sources: List[str]) -> str:
     )
 
 
+def _split_system(prompt_template: str) -> Tuple[Optional[str], str]:
+    """A template may carry the traced call's own system prompt in the SDK's flattened form,
+    "system: <system prompt>\n\nuser: <template>" (vis-api builds it so from a trace; the proto
+    has no field for it). Returns (system prompt or None, template without it)."""
+    if prompt_template.startswith(_SYSTEM_PREFIX) and _USER_SEPARATOR in prompt_template:
+        system, template = prompt_template[len(_SYSTEM_PREFIX):].split(_USER_SEPARATOR, 1)
+        return system, template
+    return None, prompt_template
+
+
 def _instruction_from_template(prompt_template: str) -> str:
-    return prompt_template.split("\n\nContext:")[0]
+    # The template escapes literal braces for str.format; the instruction is used as plain text.
+    return prompt_template.split("\n\nContext:")[0].replace("{{", "{").replace("}}", "}")
 
 
 def _render_prompt(prompt_template: str, chunks: List[str], sources: List[str], question: str) -> str:
@@ -63,8 +77,11 @@ def explain_chunks(
         chunk_label(i, source): chunk
         for i, (chunk, source) in enumerate(zip(retrieved_chunks, retrieved_sources))
     }
+    system, prompt_template = _split_system(prompt_template)
     instruction = _instruction_from_template(prompt_template)
-    codec = BasicPromptCodec(system=instruction + "\n\nQuestion: " + question)
+    codec = BasicPromptCodec(
+        system=(f"{system}\n\n" if system else "") + instruction + "\n\nQuestion: " + question
+    )
     handler = DataHandler(data)
     model = OllamaInterface(model_name=model_name, temperature=temperature, max_tokens=max_tokens)
 
@@ -93,6 +110,7 @@ def counterfactual_check(
     top_chunk_index: int,
     max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
+    system, prompt_template = _split_system(prompt_template)
     model = OllamaInterface(model_name=model_name, temperature=temperature, max_tokens=max_tokens)
 
     original_prompt = _render_prompt(prompt_template, retrieved_chunks, retrieved_sources, question)
@@ -104,7 +122,7 @@ def counterfactual_check(
     def _ask(user_content: str) -> str:
         return model.generate(
             [
-                {"role": "system", "content": SYSTEM_MESSAGE},
+                {"role": "system", "content": system or SYSTEM_MESSAGE},
                 {"role": "user", "content": user_content},
             ]
         )
@@ -152,6 +170,7 @@ def explain_sentences(
     """Sentence-level Shapley attribution: every sentence in the instruction and in each
     retrieved chunk is its own feature; the question is pinned via permanent_keys (always
     present, never masked/scored) since its necessity isn't in question."""
+    _, prompt_template = _split_system(prompt_template)
     instruction = _instruction_from_template(prompt_template)
 
     data: Dict[str, str] = {}
@@ -209,6 +228,7 @@ def counterfactual_check_sentence(
     if place == "question":
         return None
 
+    system, prompt_template = _split_system(prompt_template)
     model = OllamaInterface(model_name=model_name, temperature=temperature, max_tokens=max_tokens)
     original_prompt = _render_prompt(prompt_template, retrieved_chunks, retrieved_sources, question)
 
@@ -238,7 +258,7 @@ def counterfactual_check_sentence(
     def _ask(user_content: str) -> str:
         return model.generate(
             [
-                {"role": "system", "content": SYSTEM_MESSAGE},
+                {"role": "system", "content": system or SYSTEM_MESSAGE},
                 {"role": "user", "content": user_content},
             ]
         )
