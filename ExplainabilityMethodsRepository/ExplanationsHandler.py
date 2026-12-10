@@ -1754,7 +1754,10 @@ class RagAttributionHandler(BaseExplanationHandler):
             explanation_method='rag_attribution',
             explainability_model=request.rag_model_name,
             plot_name='RAG Chunk Attribution',
-            plot_descr="Shapley-value attribution of each retrieved chunk's contribution to the generated answer.",
+            plot_descr=" ".join(filter(None, [
+                "Shapley-value attribution of each retrieved chunk's contribution to the generated answer.",
+                result.get("sampling"),
+            ])),
             plot_type='BarPlot',
             rag_output=result["output"],
             rag_attribution=attribution_entries,
@@ -1823,10 +1826,11 @@ class RagAttributionHandler(BaseExplanationHandler):
             explanation_method='rag_attribution',
             explainability_model=request.rag_model_name,
             plot_name='RAG Sentence Attribution',
-            plot_descr=(
+            plot_descr=" ".join(filter(None, [
                 "Shapley-value attribution of each instruction/context sentence's contribution "
-                "to the generated answer (question pinned, always present)."
-            ),
+                "to the generated answer (question pinned, always present).",
+                result.get("sampling"),
+            ])),
             plot_type='BarPlot',
             rag_output=result["output"],
             rag_attribution=attribution_entries,

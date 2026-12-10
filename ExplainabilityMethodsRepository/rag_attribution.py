@@ -1,3 +1,4 @@
+import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -5,6 +6,7 @@ from llmSHAP.data_handler import DataHandler
 from llmSHAP.generation import Generation
 from llmSHAP.prompt_codec import BasicPromptCodec, PromptCodec
 from llmSHAP.attribution_methods.shapley_attribution import ShapleyAttribution
+from llmSHAP.attribution_methods.coalition_sampler import CoalitionSampler, FullEnumerationSampler
 
 from ExplainabilityMethodsRepository.ollama_interface import OllamaInterface
 
@@ -14,6 +16,51 @@ _SYSTEM_PREFIX = "system: "
 _USER_SEPARATOR = "\n\nuser: "
 QUESTION_KEY = "question"
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+# Exact Shapley values need every subset of the documents: 2^n model calls. Up to EXACT_MAX_PLAYERS
+# that stays small (32 calls); above it the values are estimated within SAMPLED_CALL_BUDGET calls.
+# vis-api mirrors these numbers to estimate run time (TraceAttributionService.expectedCalls).
+EXACT_MAX_PLAYERS = 5
+SAMPLED_CALL_BUDGET = 48
+
+
+class PermutationSampler(CoalitionSampler):
+    """Monte Carlo Shapley: the same random orderings for every player, where a player's coalition
+    in an ordering is the players before it. Averaging its marginal contributions over the orderings
+    is an unbiased estimate of its Shapley value. Because every player draws its coalitions from the
+    same orderings, they are prefixes of those orderings, and llmSHAP's output cache turns
+    `permutations` orderings into at most permutations * (n - 1) + 2 model calls."""
+
+    def __init__(self, keys: List[Any], permutations: int, seed: int = 0):
+        rng = random.Random(seed)
+        self.orders = []
+        for _ in range(permutations):
+            order = list(keys)
+            rng.shuffle(order)
+            self.orders.append(order)
+        self.weight = 1.0 / permutations
+
+    def __call__(self, feature, keys):
+        for order in self.orders:
+            yield set(order[: order.index(feature)]), self.weight
+
+
+def permutations_for(players: int) -> int:
+    """Orderings that fit SAMPLED_CALL_BUDGET: each costs n - 1 calls beyond the shared empty and full ones."""
+    return max(2, (SAMPLED_CALL_BUDGET - 2) // max(1, players - 1))
+
+
+def choose_sampler(keys: List[Any]) -> Tuple[CoalitionSampler, Optional[str]]:
+    """Exact enumeration for few players; shared random orderings otherwise. The note says which."""
+    n = len(keys)
+    if n <= EXACT_MAX_PLAYERS:
+        return FullEnumerationSampler(n), None
+    m = permutations_for(n)
+    note = (
+        f"Estimated from {m} random orderings of the {n} documents "
+        f"(about {m * (n - 1) + 2} model calls instead of {2 ** n}), so documents with close scores may swap places."
+    )
+    return PermutationSampler(keys, m), note
 
 
 def _normalize(text: str) -> str:
@@ -85,15 +132,18 @@ def explain_chunks(
     handler = DataHandler(data)
     model = OllamaInterface(model_name=model_name, temperature=temperature, max_tokens=max_tokens)
 
+    sampler, sampling = choose_sampler(handler.get_keys(exclude_permanent_keys=True))
     result = ShapleyAttribution(
         model=model,
         data_handler=handler,
         prompt_codec=codec,
+        sampler=sampler,
         use_cache=True,
         num_threads=8,
     ).attribution()
 
     return {
+        "sampling": sampling,
         "output": result.output,
         "attribution": result.attribution,
         "heatmap": result.render(),
@@ -194,15 +244,18 @@ def explain_sentences(
     handler = DataHandler(data, permanent_keys={QUESTION_KEY})
     model = OllamaInterface(model_name=model_name, temperature=temperature, max_tokens=max_tokens)
 
+    sampler, sampling = choose_sampler(handler.get_keys(exclude_permanent_keys=True))
     result = ShapleyAttribution(
         model=model,
         data_handler=handler,
         prompt_codec=SentenceCodec(),
+        sampler=sampler,
         use_cache=True,
         num_threads=8,
     ).attribution()
 
     return {
+        "sampling": sampling,
         "output": result.output,
         "attribution": result.attribution,
         "heatmap": result.render(),
